@@ -28,34 +28,37 @@ void CameraServiceExtFactory::ensureLoaded() {
     }
     ALOGI("CameraServiceExtFactory: getExtFactoryImpl at %p", getExtFactoryImpl);
 
-    // Triple indirection as determined from logs: getExtFactoryImpl returns ptr to ptr to ptr to function
-    void* ptrToPtr = getExtFactoryImpl();
-    if (ptrToPtr == nullptr) {
+    // getExtFactoryImpl returns the ExtFactory* singleton directly.
+    // vtable[0] = getCameraServiceExt() -> returns CameraServiceExt* (the real extension object).
+    void* extFactory = getExtFactoryImpl();
+    if (extFactory == nullptr) {
         ALOGE("CameraServiceExtFactory: getExtFactoryImpl returned null");
         dlclose(handle);
         return;
     }
+    ALOGI("CameraServiceExtFactory: ExtFactory singleton at %p", extFactory);
 
-    void* ptrToFunc = *(void**)ptrToPtr;
-    if (ptrToFunc == nullptr) {
-        ALOGE("CameraServiceExtFactory: first deref gave null");
+    // Invoke getCameraServiceExt via vtable[0] to get the real extension object.
+    using GetCameraServiceExtFunc = void* (*)(void*);
+    GetCameraServiceExtFunc getCameraServiceExt = *(GetCameraServiceExtFunc*)extFactory;
+    if (getCameraServiceExt == nullptr) {
+        ALOGE("CameraServiceExtFactory: vtable[0] (getCameraServiceExt) is null");
         dlclose(handle);
         return;
     }
 
-    void* actualFunc = *(void**)ptrToFunc;
-    if (actualFunc == nullptr) {
-        ALOGE("CameraServiceExtFactory: second deref gave null");
+    sExtObject = getCameraServiceExt(extFactory);
+    if (sExtObject == nullptr) {
+        ALOGE("CameraServiceExtFactory: getCameraServiceExt returned null");
         dlclose(handle);
         return;
     }
-    ALOGI("CameraServiceExtFactory: actual factory function at %p", actualFunc);
+    ALOGI("CameraServiceExtFactory: real extension object (CameraServiceExt) at %p", sExtObject);
 
-    sFunctionTable = operator new(8);
-    *(void**)sFunctionTable = actualFunc;
-    ALOGI("CameraServiceExtFactory: function table at %p", sFunctionTable);
+    // Store ExtFactory* as the function table (for compatibility with getInstance())
+    sFunctionTable = extFactory;
 
-    // Resolve onTransact (for direct call via vtable)
+    // Resolve onTransact for direct calls
     sOnTransactFunc = (int (*)(void*, uint32_t, const Parcel&, Parcel*, uint32_t))
         dlsym(handle, "_ZN7android20CameraServiceExtImpl10onTransactEjRKNS_6ParcelEPS1_j");
     if (sOnTransactFunc == nullptr) {
@@ -67,25 +70,14 @@ void CameraServiceExtFactory::ensureLoaded() {
 
 void* CameraServiceExtFactory::getInstance() {
     ensureLoaded();
-    return sFunctionTable;   // may be null
+    return sFunctionTable;  // returns ExtFactory* singleton (may be null)
 }
 
 int CameraServiceExtFactory::onTransact(uint32_t code, const Parcel& data, Parcel* reply, uint32_t flags) {
     ensureLoaded();
     if (sExtObject == nullptr) {
-        if (sFunctionTable == nullptr) {
-            ALOGE("CameraServiceExtFactory::onTransact: extension not loaded");
-            return -1;
-        }
-        void* actualFunc = *(void**)sFunctionTable;
-        if (actualFunc == nullptr) return -1;
-        typedef void* (*GetObjectFunc)();
-        sExtObject = ((GetObjectFunc)actualFunc)();
-        if (sExtObject == nullptr) {
-            ALOGE("CameraServiceExtFactory: factory returned null");
-            return -1;
-        }
-        ALOGI("CameraServiceExtFactory: real extension object at %p", sExtObject);
+        ALOGE("CameraServiceExtFactory::onTransact: extension object not initialized");
+        return -1;
     }
 
     if (sOnTransactFunc == nullptr) {
